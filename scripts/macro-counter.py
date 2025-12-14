@@ -7,8 +7,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 import napari
 import vispy.app
-from tifffile import TiffFile, imwrite
-from scipy.ndimage import uniform_filter1d, maximum_filter
+from tifffile import TiffFile
+from scipy.ndimage import convolve1d, maximum_filter
 from skimage import measure, morphology
 
 # Ensure Qt6 is used for Vispy/Napari
@@ -18,17 +18,21 @@ vispy.app.use_app("pyqt6")
 # === Configuration ===
 @dataclass(frozen=True)
 class Config:
-    file_path: Path = Path("../materials/stage_1_hyperstack.ome.tif")
-    threshold: int = 150
+    file_path: Path = Path("../materials/stage_1_filtered.ome.tif")
+    threshold: int = 100
 
     # Merges blobs if they are within this many pixels of each other
-    merge_distance: int = 15
+    merge_distance: int = 8
     # The pixels between blobs must be at least this bright to allow a merge
     connectivity_threshold: int = 1300
 
-    window_size: int = 3
-    min_blob_size: int = 70
+    # Window size (radius). The full kernel width will be 2 * window_size + 1.
+    # A window of 2 means looking 2 frames back and 2 frames forward.
+    window_size: int = 2
+
+    min_blob_size: int = 80
     red_thresh: int = 1500
+    delete_thresh: int = 1000
 
 
 def load_hyperstack(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -43,11 +47,61 @@ def load_hyperstack(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     )
 
 
-def get_temporal_bgr_subtracted(stack: np.ndarray, window: int) -> np.ndarray:
-    """Calculates temporal background subtraction."""
-    print("Calculating background subtraction...")
-    avg = uniform_filter1d(stack, size=window, axis=0, mode="nearest")
-    return np.clip(stack - avg, 0, None)
+def get_temporal_bgr_subtracted(
+    stack: np.ndarray, window: int, frame_indices: list[int] = None
+) -> np.ndarray:
+    """
+    Calculates temporal background subtraction using a Triangular (Linear) Weighted
+    moving average. Center frame has highest weight; edges have lowest.
+    """
+    print(f"Calculating background subtraction (Triangular window={window})...")
+
+    # 1. Create a Triangular Kernel (e.g. window=2 -> [1, 2, 3, 2, 1])
+    #    This ensures closer frames are weighted more heavily than distant ones.
+    radius = window
+    kernel_size = 2 * radius + 1
+    kernel = np.bartlett(kernel_size + 2)[1:-1]  # Create triangle shape
+    kernel = kernel / kernel.sum()  # Normalize so sum is 1.0
+
+    # If no indices provided, assume continuous 0..N (Simple Convolution)
+    if frame_indices is None:
+        avg = convolve1d(stack, weights=kernel, axis=0, mode="nearest")
+        return np.clip(stack - avg, 0, None)
+
+    # === Normalized Convolution for Gapped Data ===
+
+    # 2. Determine full timeline dimensions
+    max_time = max(frame_indices) + 1
+    full_shape = (max_time, *stack.shape[1:])
+
+    # 3. Expand stack and create validity mask
+    expanded_stack = np.zeros(full_shape, dtype=np.float64)
+    mask = np.zeros(full_shape, dtype=np.float64)
+
+    # Fill known data
+    expanded_stack[frame_indices] = stack
+    mask[frame_indices] = 1.0
+
+    # 4. Apply Triangular Kernel to Data and Mask separately
+    #    mode='constant', cval=0.0 prevents edge artifacts
+    smooth_data = convolve1d(
+        expanded_stack, weights=kernel, axis=0, mode="constant", cval=0.0
+    )
+    smooth_mask = convolve1d(mask, weights=kernel, axis=0, mode="constant", cval=0.0)
+
+    # 5. Normalize (Data / Mask) to get the true weighted average
+    #    This corrects for the fact that some "weights" fell on empty gaps.
+    full_background = np.divide(
+        smooth_data,
+        smooth_mask,
+        out=np.zeros_like(smooth_data),
+        where=smooth_mask > 1e-6,
+    )
+
+    # 6. Extract only the original frames to match input shape
+    actual_background = full_background[frame_indices]
+
+    return np.clip(stack - actual_background, 0, None)
 
 
 def apply_distance_merge(
@@ -60,40 +114,26 @@ def apply_distance_merge(
     if labels.max() == 0:
         return labels
 
-    #    The background must be 'okay' (not pitch black), but doesn't need to be super bright.
     valid_background = intensity > cfg.connectivity_threshold
-
-    #    Dilate blobs by 'merge_distance'. If they touch after dilation, they are close.
-    #    maximum_filter is a very fast way to do binary dilation.
     dilated_blobs = maximum_filter(binary, size=cfg.merge_distance)
 
-    # 3. Create Bridges
-    #    A connection exists if we are close (dilated) AND the path is valid (background)
-    #    This prevents merging through dark gaps even if they are close.
     bridges = dilated_blobs & valid_background
     bridge_labels = measure.label(bridges)
 
     if bridge_labels.max() == 0:
         return labels
 
-    #    If two blobs touch the same Bridge ID, they get merged.
-    # Init lookup: Map every label to a unique new ID (shifted to avoid collision)
     lookup = np.arange(labels.max() + 1) + bridge_labels.max()
     lookup[0] = 0
 
-    # Find which blobs touch which bridges
     for prop in measure.regionprops(bridge_labels):
         coords = tuple(zip(*prop.coords))
-
-        # Get all blob IDs under this bridge
         blobs_in_bridge = np.unique(labels[coords])
         blobs_in_bridge = blobs_in_bridge[blobs_in_bridge > 0]
 
-        # Assign them all to the bridge's label
         if len(blobs_in_bridge) > 0:
             lookup[blobs_in_bridge] = prop.label
 
-    # Apply lookup to the whole image
     return lookup[labels]
 
 
@@ -106,13 +146,11 @@ def process_frames(
     total_frames = len(bgr_stack)
 
     for i, (bgr_frame, red_frame) in enumerate(zip(bgr_stack, red_stack)):
-        # Create Binary Mask
         binary = (bgr_frame > cfg.threshold) & (red_frame < cfg.red_thresh)
         binary = morphology.remove_small_objects(binary, min_size=cfg.min_blob_size)
 
         merged_labels = apply_distance_merge(binary, green_stack[i], cfg)
 
-        # Calculate centroids
         regions = measure.regionprops(merged_labels)
         centroids = [r.centroid for r in regions]
 
@@ -155,12 +193,9 @@ def view_napari(green, bright, red, bgr, blobs, points):
         blending="additive",
         name="Subtracted",
     )
-
-    # set opacity to 1.0, and blending to translucent so it sits solid on top.
     v.add_image(
         (blobs > 0), colormap="blue", opacity=1.0, blending="additive", name="Blobs"
     )
-    # --- END MODIFIED SECTION ---
 
     if points.size > 0:
         v.add_points(points, face_color="red", size=5, name="Centroids")
@@ -176,7 +211,6 @@ def main():
     # 1. Load & Preprocess
     green, bright, red = load_hyperstack(cfg.file_path)
     bgr_sub = get_temporal_bgr_subtracted(green, cfg.window_size)
-    imwrite("bgr_subtracted.tif", bgr_sub.astype(np.float64))
 
     # 2. Allocate Output Arrays
     blob_stack = np.zeros_like(bgr_sub, dtype=np.int32)
