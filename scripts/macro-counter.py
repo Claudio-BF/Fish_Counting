@@ -25,10 +25,7 @@ class Config:
     merge_distance: int = 8
     # The pixels between blobs must be at least this bright to allow a merge
     connectivity_threshold: int = 1300
-
-    # Window size (radius). The full kernel width will be 2 * window_size + 1.
-    # A window of 2 means looking 2 frames back and 2 frames forward.
-    window_size: int = 2
+    window_size: int = 3
 
     min_blob_size: int = 80
     red_thresh: int = 1500
@@ -46,70 +43,15 @@ def load_hyperstack(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         data[:, 2].astype(np.float64),
     )
 
-
-def get_temporal_bgr_subtracted(
-    stack: np.ndarray, window: int, frame_indices: list[int] = None
-) -> np.ndarray:
-    """
-    Calculates temporal background subtraction using a Triangular (Linear) Weighted
-    moving average. Center frame has highest weight; edges have lowest.
-    """
-    print(f"Calculating background subtraction (Triangular window={window})...")
-
-    # 1. Create a Triangular Kernel (e.g. window=2 -> [1, 2, 3, 2, 1])
-    #    This ensures closer frames are weighted more heavily than distant ones.
-    radius = window
-    kernel_size = 2 * radius + 1
-    kernel = np.bartlett(kernel_size + 2)[1:-1]  # Create triangle shape
-    kernel = kernel / kernel.sum()  # Normalize so sum is 1.0
-
-    # If no indices provided, assume continuous 0..N (Simple Convolution)
-    if frame_indices is None:
-        avg = convolve1d(stack, weights=kernel, axis=0, mode="nearest")
-        return np.clip(stack - avg, 0, None)
-
-    # === Normalized Convolution for Gapped Data ===
-
-    # 2. Determine full timeline dimensions
-    max_time = max(frame_indices) + 1
-    full_shape = (max_time, *stack.shape[1:])
-
-    # 3. Expand stack and create validity mask
-    expanded_stack = np.zeros(full_shape, dtype=np.float64)
-    mask = np.zeros(full_shape, dtype=np.float64)
-
-    # Fill known data
-    expanded_stack[frame_indices] = stack
-    mask[frame_indices] = 1.0
-
-    # 4. Apply Triangular Kernel to Data and Mask separately
-    #    mode='constant', cval=0.0 prevents edge artifacts
-    smooth_data = convolve1d(
-        expanded_stack, weights=kernel, axis=0, mode="constant", cval=0.0
-    )
-    smooth_mask = convolve1d(mask, weights=kernel, axis=0, mode="constant", cval=0.0)
-
-    # 5. Normalize (Data / Mask) to get the true weighted average
-    #    This corrects for the fact that some "weights" fell on empty gaps.
-    full_background = np.divide(
-        smooth_data,
-        smooth_mask,
-        out=np.zeros_like(smooth_data),
-        where=smooth_mask > 1e-6,
-    )
-
-    # 6. Extract only the original frames to match input shape
-    actual_background = full_background[frame_indices]
-
-    return np.clip(stack - actual_background, 0, None)
-
+def get_temporal_bgr_subtracted(stack: np.ndarray, window: int) -> np.ndarray:
+    print("Calculating background subtraction...")
+    avg = uniform_filter1d(stack, size=window, axis=0, mode="nearest")
+    return np.clip(stack - avg, 0, None)
 
 def apply_distance_merge(
     binary: np.ndarray, intensity: np.ndarray, cfg: Config
 ) -> np.ndarray:
-    """
-    Merges blobs that are spatially close and sit on a reasonably bright background.
-    """
+
     labels = measure.label(binary)
     if labels.max() == 0:
         return labels

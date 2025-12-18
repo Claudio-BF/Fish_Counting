@@ -15,9 +15,7 @@ channel_thresholds = [
 def main():
     if not input_path.exists():
         sys.exit("Input file not found.")
-
     print(f"Loading {input_path}...")
-
     with TiffFile(input_path) as tif:
         data = tif.asarray()
 
@@ -28,17 +26,13 @@ def main():
             res = None
 
     print(f"Original shape: {data.shape}")
-
     num_frames = data.shape[0]
     final_keep_mask = np.ones(num_frames, dtype=bool)
 
     for ch_idx, threshold in channel_thresholds:
         print(f"Applying filter: Channel {ch_idx} sum >= {threshold}")
-
         channel_sums = np.sum(data[:, ch_idx], axis=(-2, -1))
-
         channel_pass_mask = channel_sums >= threshold
-
         final_keep_mask = final_keep_mask & channel_pass_mask
 
     filtered_data = data[final_keep_mask]
