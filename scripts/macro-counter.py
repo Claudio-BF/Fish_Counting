@@ -8,8 +8,15 @@ import matplotlib.pyplot as plt
 import napari
 import vispy.app
 from tifffile import TiffFile
-from scipy.ndimage import convolve1d, maximum_filter
+from scipy.signal import find_peaks
+from scipy.ndimage import (
+    convolve1d,
+    maximum_filter,
+    uniform_filter1d,
+    gaussian_filter1d,
+)
 from skimage import measure, morphology
+# adding normalization
 
 # Ensure Qt6 is used for Vispy/Napari
 vispy.app.use_app("pyqt6")
@@ -19,17 +26,16 @@ vispy.app.use_app("pyqt6")
 @dataclass(frozen=True)
 class Config:
     file_path: Path = Path("../materials/stage_1_filtered.ome.tif")
-    threshold: int = 100
+    threshold: float = 0.2
 
     # Merges blobs if they are within this many pixels of each other
     merge_distance: int = 8
     # The pixels between blobs must be at least this bright to allow a merge
-    connectivity_threshold: int = 1300
+    connectivity_threshold: float = 0.4
     window_size: int = 3
 
     min_blob_size: int = 80
-    red_thresh: int = 1500
-    delete_thresh: int = 1000
+    red_thresh: float = 1500
 
 
 def load_hyperstack(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -43,15 +49,45 @@ def load_hyperstack(path: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         data[:, 2].astype(np.float64),
     )
 
+
 def get_temporal_bgr_subtracted(stack: np.ndarray, window: int) -> np.ndarray:
     print("Calculating background subtraction...")
     avg = uniform_filter1d(stack, size=window, axis=0, mode="nearest")
     return np.clip(stack - avg, 0, None)
 
+
+def equalize(stack: np.ndarray):
+    for i, img in enumerate(stack):
+        # Compute histogram with numpy
+        hist, bins = np.histogram(img.ravel(), bins=1250, range=(750, 2000))
+        hist_smooth = gaussian_filter1d(hist.astype(float), sigma=20.0)
+        centers = (bins[:-1] + bins[1:]) / 2
+
+        # Find all peaks in the histogram
+        peaks, _ = find_peaks(hist_smooth, height=np.max(hist) * 0.05)
+        peak_centers = centers[peaks]
+
+        # print(f"  Peaks at: {peak_centers}")
+        # plt.hist(img.ravel(), bins=1250, range=(750, 2000), color="gray")
+        # for pc in peak_centers:
+        #     plt.axvline(pc, color="red", linestyle="--", linewidth=1)
+        # plt.title("Brightness Histogram")
+        # plt.show()
+
+        stack[i, :] *= 1000.0 / peak_centers[1]
+
+
+def normalize(stack: np.ndarray):
+    p1, p99 = np.percentile(stack, (0.5, 99.5))
+    stack -= p1
+    diff = p99 - p1
+    stack /= diff
+    np.clip(stack, 0, 1, out=stack)
+
+
 def apply_distance_merge(
     binary: np.ndarray, intensity: np.ndarray, cfg: Config
 ) -> np.ndarray:
-
     labels = measure.label(binary)
     if labels.max() == 0:
         return labels
@@ -122,7 +158,7 @@ def view_napari(green, bright, red, bgr, blobs, points):
     v.add_image(
         green,
         colormap="green",
-        contrast_limits=(800, 1700),
+        contrast_limits=(0, 1.5),
         blending="additive",
         name="Green",
     )
@@ -131,7 +167,7 @@ def view_napari(green, bright, red, bgr, blobs, points):
     v.add_image(
         bgr,
         visible=False,
-        contrast_limits=(0, 50),
+        contrast_limits=(0, 0.1),
         blending="additive",
         name="Subtracted",
     )
@@ -152,6 +188,9 @@ def main():
 
     # 1. Load & Preprocess
     green, bright, red = load_hyperstack(cfg.file_path)
+    equalize(green)
+    normalize(green)
+    normalize(red)
     bgr_sub = get_temporal_bgr_subtracted(green, cfg.window_size)
 
     # 2. Allocate Output Arrays
