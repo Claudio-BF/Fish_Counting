@@ -7,7 +7,7 @@ input_path = Path("../materials/stage_1_hyperstack.ome.tif")
 output_path = Path("../materials/stage_1_filtered.ome.tif")
 
 channel_thresholds = [
-    (1, 1000000000),  # Channel 1 needs sum >= 1,000,000,000
+    (1, 1000000),  # Channel 1 needs sum >= 1,000,000,000
     (2, 5),  # Channel 2 needs sum >= 5
 ]
 
